@@ -224,6 +224,8 @@ data class Turn(
     val outcome: TurnOutcome? = null,
     /** This turn's own todo list (dsh's todos are turn-scoped); null when it wrote none. */
     val todos: List<TodoItem>? = null,
+    /** Latest plugin records for the final assistant step, keyed by exact event type. */
+    val replyRecords: Map<String, JsonObject> = emptyMap(),
 ) {
     val todoCounts: TodoCounts? get() = todos?.let { TodoCounts.of(it) } ?: outcome?.todos
     val endReason: EndReason? get() = endReasonOf(status, outcome, todoCounts)
@@ -248,6 +250,16 @@ data class Conversation(
 }
 
 object Projector {
+    private data class ReplyStep(val turn: Int, val step: Int) {
+        companion object {
+            fun of(data: JsonObject): ReplyStep? {
+                val turn = data.i("turn") ?: return null
+                val step = data.i("step") ?: return null
+                return ReplyStep(turn, step)
+            }
+        }
+    }
+
     private class TurnB(val key: String, var number: Int?, var start: Long) {
         var user: UserMsg? = null
         val blocks = mutableListOf<Block>()
@@ -257,11 +269,20 @@ object Projector {
         var usage = Usage()
         var outcome: TurnOutcome? = null
         var todos: List<TodoItem>? = null
-        fun build() = Turn(key, number, user, blocks.toList(), start, end, status, error, usage, outcome, todos)
+        var replyStep: ReplyStep? = null
+
+        fun build(records: Map<ReplyStep, Map<String, JsonObject>>): Turn {
+            val reply = blocks.lastOrNull() as? Block.Text
+            val replyRecords = if (status == TurnStatus.Completed && reply?.interrupted == false) {
+                replyStep?.let(records::get).orEmpty()
+            } else emptyMap()
+            return Turn(key, number, user, blocks.toList(), start, end, status, error, usage, outcome, todos, replyRecords)
+        }
     }
 
     fun conversation(events: List<LoggedEvent>, running: Boolean): Conversation {
         val turns = mutableListOf<TurnB>()
+        val replyRecords = mutableMapOf<ReplyStep, MutableMap<String, JsonObject>>()
         var todos: List<TodoItem>? = null
         var context = 0L
         var total = Usage()
@@ -330,7 +351,10 @@ object Projector {
                     val t = current(e.time, e.seq)
                     val content = d.o("message")?.get("content")
                     reasoningOf(content).takeIf { it.isNotBlank() }?.let { t.blocks += Block.Reasoning("r${e.seq}", it) }
-                    textOf(content).takeIf { it.isNotBlank() }?.let { t.blocks += Block.Text("x${e.seq}", it, d.b("interrupted") == true) }
+                    textOf(content).takeIf { it.isNotBlank() }?.let {
+                        t.blocks += Block.Text("x${e.seq}", it, d.b("interrupted") == true)
+                        t.replyStep = ReplyStep.of(d)
+                    }
                     Usage.of(d.o("usage"))?.let { u -> t.usage += u; total += u; if (u.input > 0) context = u.input }
                 }
                 "tool/call" -> {
@@ -415,10 +439,14 @@ object Projector {
                     t.blocks += Block.Notice("n${e.seq}", d.s("text") ?: "", kind)
                     if (kind in CONTINUATION_NOTICES) awaiting = t
                 }
+                else -> if (e.type.startsWith("plugin:") && !e.isReplacement()) {
+                    val step = ReplyStep.of(d) ?: continue
+                    replyRecords.getOrPut(step, ::mutableMapOf)[e.type] = d
+                }
             }
         }
         if (!running) open()?.let { t -> close(t, events.lastOrNull()?.time ?: t.start, TurnStatus.Stopped) }
-        return Conversation(turns.map { it.build() }, todos, context, total, cwd)
+        return Conversation(turns.map { it.build(replyRecords) }, todos, context, total, cwd)
     }
 
     // ---- trajectory projection (port of dsh ui-trajectory, phone subset) -----------------------

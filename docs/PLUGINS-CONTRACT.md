@@ -258,6 +258,36 @@ extension network requests of its own.
   "running" plugin with nothing to open. Not a WebView: it would mean shipping dsh's web app (60+ client packages,
   webserver, api-gateway) for plugin pages alone.
 
+### Native reply bodies
+
+An Android host can provide a `ReplyBodyRenderer` for an exact `plugin:…/…` session event type
+through `LocalReplyBodyRenderers`. The renderer is Compose code compiled into the host.
+A plugin supplies data in a saved session event with the integer `turn` and `step` of the
+assistant message. For example, a `plugin:example/answer` event could have this data:
+
+```json
+{"turn":1,"step":2,"version":1,"text":"A compact answer"}
+```
+
+The host projects the latest record of each type for the final assistant step of a completed
+turn, using the current session log. The same log supplies the records when a conversation
+reopens. Renderers are tried in the order the host provides them. Each decodes its own format
+and returns a composable or `null` for data it cannot display. With no accepting renderer,
+the app shows the original Markdown.
+
+```kotlin
+val renderer = ReplyBodyRenderer("plugin:example/answer") { record ->
+    val value = (record["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (record["version"] == JsonPrimitive(1) && !value.isNullOrBlank()) {
+        val body: @Composable () -> Unit = { Text(value) }
+        body
+    } else null
+}
+CompositionLocalProvider(LocalReplyBodyRenderers provides listOf(renderer)) {
+    // Host conversation content goes here.
+}
+```
+
 ## 7. DS-Bot
 
 Refused at install with `needs-web-services` (`connection`, `sessionController`, `workspaceRegistry`). Checked:
